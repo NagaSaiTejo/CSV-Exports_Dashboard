@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stream Export Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f3f4f6; }
+        .glass { background: rgba(255, 255, 255, 0.9); backdrop-filter: blur(10px); }
+        .progress-bar-animated { transition: width 0.3s ease; }
+    </style>
+</head>
+<body class="min-h-screen text-gray-800 flex flex-col items-center justify-center p-6 bg-gradient-to-br from-indigo-100 to-white">
+
+    <main class="glass rounded-2xl shadow-xl w-full max-w-2xl p-8 border border-white/50">
+        <header class="mb-8 text-center">
+            <h1 class="text-3xl font-bold text-gray-900 mb-2">Data Export Console</h1>
+            <p class="text-gray-500">Initiate large CSV exports and track real-time progress.</p>
+        </header>
+
+        <section class="flex justify-center mb-8 gap-4">
+            <button id="start-btn" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-3 px-8 rounded-full shadow-lg transition transform hover:-translate-y-1">
+                Start Export
+            </button>
+            <button id="cancel-btn" class="hidden bg-red-500 hover:bg-red-600 text-white font-semibold py-3 px-8 rounded-full shadow-lg transition transform hover:-translate-y-1">
+                Cancel Export
+            </button>
+        </section>
+
+        <!-- Dynamic Output Container -->
+        <section id="status-container" class="hidden p-6 bg-white rounded-xl border border-gray-100 shadow-sm relative overflow-hidden">
+            <h2 id="status-title" class="text-xl font-semibold mb-4 capitalize text-indigo-700">Initializing...</h2>
+            
+            <div id="progress-wrapper" class="mb-2">
+                <div class="w-full bg-gray-200 rounded-full h-4 relative overflow-hidden">
+                    <div id="progress-bar" class="progress-bar-animated bg-indigo-500 h-4 rounded-full" style="width: 0%;"></div>
+                </div>
+            </div>
+            
+            <div class="flex justify-between text-sm text-gray-600 mt-3 font-medium">
+                <span id="percentage">0%</span>
+                <span id="metrics">Waiting for metrics...</span>
+            </div>
+
+            <div id="download-container" class="mt-6 flex justify-center hidden">
+                <a id="download-link" href="#" class="inline-flex items-center gap-2 bg-green-500 hover:bg-green-600 text-white py-2 px-6 rounded-lg font-semibold shadow transition">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+                    Download CSV
+                </a>
+            </div>
+            
+            <div id="error-message" class="mt-4 text-red-500 text-sm font-semibold text-center hidden"></div>
+        </section>
+
+        <!-- Log Area -->
+        <section class="mt-8">
+            <h3 class="text-sm font-bold text-gray-400 mb-2 uppercase tracking-wide">Jobs History</h3>
+            <ul id="history-list" class="space-y-3 max-h-48 overflow-y-auto">
+                <li class="text-sm text-gray-500 text-center py-4">No recent jobs available.</li>
+            </ul>
+        </section>
+    </main>
+
+    <script>
+        const startBtn = document.getElementById('start-btn');
+        const cancelBtn = document.getElementById('cancel-btn');
+        const statusContainer = document.getElementById('status-container');
+        const statusTitle = document.getElementById('status-title');
+        const progressBar = document.getElementById('progress-bar');
+        const progressWrapper = document.getElementById('progress-wrapper');
+        const percentageText = document.getElementById('percentage');
+        const metricsText = document.getElementById('metrics');
+        const downloadContainer = document.getElementById('download-container');
+        const downloadLink = document.getElementById('download-link');
+        const errorMessage = document.getElementById('error-message');
+        const historyList = document.getElementById('history-list');
+
+        let ws = null;
+        let currentExportId = null;
+        let pingInterval = null;
+
+        // Fetch History
+        async function fetchHistory() {
+            try {
+                const res = await fetch('/api/exports');
+                if(!res.ok) return;
+                const data = await res.json();
+                
+                if (data.exports && data.exports.length > 0) {
+                    historyList.innerHTML = data.exports.map(job => 
+                        `<li class="p-3 bg-white rounded-lg shadow-sm text-sm border-l-4 ${job.status === 'completed' ? 'border-green-400' : job.status === 'failed' ? 'border-red-400' : 'border-indigo-400'} flex justify-between">
+                            <span class="font-mono text-xs text-gray-500">${job.exportId.slice(0, 8)}...</span>
+                            <span class="font-semibold capitalize">${job.status}</span>
+                        </li>`
+                    ).join('');
+                }
+            } catch (e) { console.error('History fetch error', e); }
+        }
+
+        fetchHistory();
+
+        startBtn.addEventListener('click', async () => {
+            startBtn.disabled = true;
+            
+            try {
+                const res = await fetch('/api/exports', { method: 'POST' });
+                if(!res.ok) throw new Error("Failed to start export");
+                const data = await res.json();
+                
+                currentExportId = data.exportId;
+                
+                // UI Reset
+                statusContainer.classList.remove('hidden');
+                startBtn.classList.add('hidden');
+                cancelBtn.classList.remove('hidden');
+                downloadContainer.classList.add('hidden');
+                errorMessage.classList.add('hidden');
+                progressWrapper.classList.remove('hidden');
+                
+                progressBar.style.width = '0%';
+                percentageText.innerText = '0%';
+                metricsText.innerText = 'Initializing stream...';
+                statusTitle.innerText = 'Queueing Export...';
+                statusTitle.className = 'text-xl font-semibold mb-4 capitalize text-indigo-700';
+
+                connectWebSocket(currentExportId);
+                fetchHistory();
+
+            } catch(e) {
+                alert(e.message);
+                startBtn.disabled = false;
+            }
+        });
+
+        cancelBtn.addEventListener('click', () => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ action: 'cancel' }));
+                cancelBtn.disabled = true;
+                cancelBtn.innerText = 'Cancelling...';
+            }
+        });
+
+        function connectWebSocket(exportId) {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            // Explicitly connect to port 8080 or window port
+            const wsUrl = `${protocol}//${window.location.host}/ws/exports/${exportId}`;
+            
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                console.log('WebSocket connected');
+                // Initiate explicit heartbeat ping per requirements if server requires it,
+                // Though `ws` lib client usually responds to ping automatically.
+                // We'll send text "ping" every 10s to ensure app-level keep-alive.
+                pingInterval = setInterval(() => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send('ping');
+                    }
+                }, 10000);
+            };
+
+            ws.onmessage = (event) => {
+                const messageText = event.data;
+                if (messageText === 'pong') return; // Heartbeat response
+
+                try {
+                    const data = JSON.parse(messageText);
+                    
+                    statusTitle.innerText = `Status: ${data.status}`;
+                    
+                    if (data.status === 'processing' && data.progress) {
+                        const { percentage, processed, total, etaSeconds } = data.progress;
+                        progressBar.style.width = `${percentage}%`;
+                        percentageText.innerText = `${percentage}%`;
+                        
+                        let etaStr = etaSeconds !== null ? `~${etaSeconds}s remaining` : 'Calculating...';
+                        metricsText.innerText = `${processed.toLocaleString()} / ${total.toLocaleString()} rows (${etaStr})`;
+                    }
+
+                    if (data.status === 'completed') {
+                        finishUp('success');
+                        statusTitle.className = 'text-xl font-semibold mb-4 capitalize text-green-600';
+                        downloadLink.href = data.downloadUrl;
+                        downloadContainer.classList.remove('hidden');
+                        progressWrapper.classList.add('hidden');
+                        metricsText.innerText = `Processed ${data.fileSize ? Math.round(data.fileSize/1024) + ' KB' : 'Success'} in ${data.durationSeconds}s`;
+                        percentageText.innerText = 'Done!';
+                        fetchHistory();
+                    }
+
+                    if (data.status === 'failed') {
+                        finishUp('error');
+                        statusTitle.className = 'text-xl font-semibold mb-4 capitalize text-red-600';
+                        errorMessage.innerText = 'Error: ' + data.error;
+                        errorMessage.classList.remove('hidden');
+                        fetchHistory();
+                    }
+
+                    if (data.status === 'cancelled') {
+                        finishUp('warning');
+                        statusTitle.className = 'text-xl font-semibold mb-4 capitalize text-yellow-600';
+                        metricsText.innerText = 'Job aborted by user.';
+                        fetchHistory();
+                    }
+
+                } catch (e) {
+                    console.warn("Non-JSON ws message", messageText);
+                }
+            };
+
+            ws.onclose = () => {
+                console.log('WebSocket disconnected');
+                clearInterval(pingInterval);
+            };
+        }
+
+        function finishUp(type) {
+            cancelBtn.classList.add('hidden');
+            cancelBtn.disabled = false;
+            cancelBtn.innerText = 'Cancel Export';
+            startBtn.classList.remove('hidden');
+            startBtn.disabled = false;
+            startBtn.innerText = 'Start New Export';
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        }
+
+    </script>
+</body>
+</html>
